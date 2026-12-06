@@ -154,3 +154,14 @@ def lab_replica():
     loops = {(4, 4): "cw", (2, 4): "cw", (2, 3): "ccw", (4, 3): "ccw"}
     decor = {(0, 0): _custom([[(0, -150), (0, 15)], [(0, 0), (150, 0)]], None)}
     return CourseSpec(route, styles, extra, loops, name="lab_replica", seed=107, decor=decor, start_bar=False)
+
+
+@scenario
+def obstacle_run():
+    """Long straights (3 tiles = 900 mm) between a corner, a marked junction and another corner: room to put a
+    block on the line and go round it (rule 1.4.6). Used by run_obstacle_batch.py --detour."""
+    route = [(5, 0), (4, 0), (3, 0), (2, 0), (1, 0), (0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 4), (2, 4),
+             (3, 4), (4, 4), (4, 5)]
+    styles = {(0, 0): "corner", (0, 4): "junction", (4, 4): "corner"}
+    extra = {(0, 4): "E"}
+    return CourseSpec(route, styles, extra, name="obstacle_run", seed=107)

@@ -111,8 +111,10 @@ class RoutePoint:
 
 def simulate(course: Course, seed=0, overrides=None, robot: RobotModel = None, timing: TimingModel = None,
              camera: CameraModel = None, look: Look = None, cfg: RunConfig = None, randomize=1.0,
-             video_path=None, core="jetbot_core"):
-    """Run the v18 controller on `course`. randomize=0 gives the nominal robot and a clean-ish camera."""
+             video_path=None, core="jetbot_core", obstacle=None, obstacle_mode="guard", stop_at_s=None):
+    """Run the v18 controller on `course`. randomize=0 gives the nominal robot and a clean-ish camera.
+    obstacle: sim.obstacle.ObstacleSpec (or None); obstacle_mode: "none" / "naive" / "guard" (sim/obstacle.py).
+    stop_at_s: end the run as REACHED once the robot is this far along the route (saves time in batches)."""
     rng = np.random.default_rng(seed)
     core = load_core(overrides, core)
     cfg = cfg or RunConfig()
@@ -130,6 +132,11 @@ def simulate(course: Course, seed=0, overrides=None, robot: RobotModel = None, t
     y0 += math.cos(course.start_pose[2]) * lat
     bot = RobotState(rmodel, x0, y0, h0, rng)
     nav = core.NavigationCoordinator()
+    obst = None
+    if obstacle is not None:
+        from .obstacle import ObstacleRuntime
+        obst = ObstacleRuntime(obstacle, course, obstacle_mode, np.random.default_rng(seed + 7919))
+        nav = obst.wrap(nav)
     tracker = RoutePoint(course)
 
     writer = None
@@ -169,6 +176,8 @@ def simulate(course: Course, seed=0, overrides=None, robot: RobotModel = None, t
             job = None
             obs, overlay, green_mask = core.perceive(img)
             left, right, state = nav.step(obs, done_t)
+            if obst is not None:
+                left, right = obst.gate(left, right)
             bot.set_motors(left, right)
             frames += 1
             p = obs.positions
@@ -199,6 +208,8 @@ def simulate(course: Course, seed=0, overrides=None, robot: RobotModel = None, t
         # ---- physics
         v, w = bot.step(cfg.physics_dt)
         t += cfg.physics_dt
+        if obst is not None and outcome is None and obst.tick(t, bot, v, tracker.s) == "COLLISION":
+            outcome, reason = "COLLISION", "drove into the obstacle at route %.0f mm" % obstacle.s_mm
         if int(t / 0.05) != int((t - cfg.physics_dt) / 0.05):
             traj.append((bot.x, bot.y))
 
@@ -206,7 +217,9 @@ def simulate(course: Course, seed=0, overrides=None, robot: RobotModel = None, t
         s, dist = tracker.update(bot.x, bot.y)
         if s > best_progress + 20:
             best_progress, best_progress_t = s, t
-        if dist > cfg.off_route_mm:
+        if obst is not None and obst.holding():
+            off_since, best_progress_t = None, t
+        elif dist > cfg.off_route_mm:
             off_since = t if off_since is None else off_since
             if t - off_since >= cfg.off_route_time:
                 outcome, reason = "OFF_ROUTE", "%.0f mm from the route" % dist
@@ -218,9 +231,15 @@ def simulate(course: Course, seed=0, overrides=None, robot: RobotModel = None, t
             outcome, reason = "NO_PROGRESS", "no progress for %.0f s" % cfg.no_progress_time
         if t > cfg.max_time:
             outcome, reason = "TIMEOUT", "time limit"
+        if stop_at_s is not None and outcome is None and tracker.s >= stop_at_s:
+            outcome, reason = "REACHED", "route %.0f mm reached" % stop_at_s
 
     if writer is not None:
         writer.release()
+    if obst is not None:
+        log.append(("obstacle", obst.removed_at, round(obst.min_clearance, 1),
+                    0 if obst.guard is None else obst.guard.stops, obst.hard.count,
+                    0 if obst.guard is None else obst.guard.detours))
     k = int(np.searchsorted(course.route_s, tracker.s))
     k = min(k, len(course.route_cell) - 1)
     ri = course.route_cell[k]
