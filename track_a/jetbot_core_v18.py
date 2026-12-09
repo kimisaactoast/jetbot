@@ -5,6 +5,22 @@ algorithm" cell, so: edit -> save -> re-run that cell -> drive. There are no Jet
 (the camera / motors / recording live in runner.py), so replay.py and the simulator can run this file too.
 
 Changes on top of v18 (each found from a recorded run):
+  18.14-d (track_a, 2026-12-09): a black-line pivot also ends when the near band is within 0.30 of centre
+         and the middle band sees the next bend on the other side (zig-zag tip and square wave: the middle
+         band never centred, so the robot spun past the line; runs 14:57, 14:59, 15:03).
+  18.14-c (track_a, 2026-12-08) = v18.14 plus:
+         - finish needs red AND silver (from v18.18): the straight drive over the red only ends in a stop if
+           the foil was seen close ahead (2 frames); red alone (a red object) is forgotten, the robot goes
+           back to following the line and ignores red for 1.5 s.
+         - square-wave corner (from v18.22): also pivot when the near band is empty and the middle band sees
+           the line at >= 0.75 to one side for 3 frames.
+         - dashed section with side dashes (from v18.20, softened): a separate tape piece running parallel
+           to our line 20-60 mm to the side switches on "dash mode" for 0.8 s. In dash mode the robot follows
+           the general path of all the pieces it sees, with the steering error capped at DASH_ERROR_MAX
+           (0.12), and never pivots; where the tape under it ends, the gap logic drives straight on.
+         - gap approach judged on near/middle only, GAP_ALIGNMENT 0.35 (from v18.19).
+         - loop corner (from v18.21): a green marker may interrupt a black-line pivot only while the near
+           band is still centred; a corner pivot is finished before the marker turn starts.
   v18.14 Finish approach: once the robot is on the red paper (confirmed, or red under it and the line gone),
          it drives straight on (FINISH_APPROACH) instead of searching for the ended line (run 07:58: it turned
          left on the red and stopped with "turn timed out"). It stops when the foil is confirmed, or
@@ -83,7 +99,7 @@ Changes on top of v18 (each found from a recorded run):
          runner.py: motor watchdog stops the motors if the loop stalls > 0.2 s (attempt 20: a 0.46 s stall
          mid-pivot over-rotated the robot and the next marker was seen for only one frame).
 """
-VERSION = "18.14"
+VERSION = "18.14-d"
 
 import time, csv
 from collections import deque, namedtuple
@@ -170,11 +186,13 @@ FINISH_CENTER_COVERAGE = 0.65
 # v18.14: once the robot is on the red paper, the black line has ended. Instead of searching for it (which
 # turned the robot left before it stopped), drive straight on until the foil is confirmed under the robot.
 FINISH_PAST_RED_TIME = 0.6     # s after the red leaves the bottom of the view -> on the foil: stop
-FINISH_APPROACH_TIMEOUT = 4.0   # s of straight driving at most (the red paper is about one tile long)
+FINISH_APPROACH_TIMEOUT = 4.0
+FINISH_RED_IGNORE_TIME = 1.5    # (v18.18) after a red object turned out not to be the finish, ignore red this long   # s of straight driving at most (the red paper is about one tile long)
 
 # ---------------------------------------------------------------- black-line controller
 TURN_ENTER = 0.55
 TURN_EXIT = 0.22
+TURN_EXIT_NEXT_BEND = 0.30     # (18.14-d) pivot end when the next bend (other side) is already in view
 TURN_EXIT_MIDDLE = 0.35     # middle band need only be roughly aligned; the next bend may already be visible
 LOOKAHEAD_GAIN = 0.40
 ZIGZAG_SPREAD = 0.60        # near and far on opposite sides by this much = two bends in view
@@ -185,6 +203,12 @@ TURN_STALL_TIMEOUT = 0.8    # fail only if the error stops shrinking for this lo
 TURN_HARD_TIMEOUT = 0.5 * LINE_PIVOT_TIME_360   # never rotate more than ~180 degrees
 SEARCH_TIMEOUT = LINE_PIVOT_TIME_360 / 3.0      # search up to ~120 degrees
 
+DASH_OFFSET_MM = 20.0            # v18.20: a separate tape piece this far to the side of our line is a decoy
+DASH_OFFSET_MAX_MM = 60.0        # v18.20: ...but not further (that is another part of the course, or a corner)
+DASH_GAP_TOL_MM = 22.0           # v18.20: crossing a gap next to decoys, new tape must be this close to our old line
+DASH_PARALLEL_DEG = 25.0
+DASH_MODE_TIME = 0.8             # s: dash mode lasts this long after the last side dash was seen
+DASH_ERROR_MAX = 0.12            # steering error cap in dash mode (follow the dashes, no sharp turns)         # v18.20: decoy dashes run parallel to our line; a corner leaves at an angle
 NEAR_JUMP_MAX = 1.0              # v18.10: near-band jump (of 2.0 image width) that means "our line is gone"
 LINE_CENTER_LIMIT = 0.22         # near + middle centred -> ignore the far band (side branches)
 LINE_MIDDLE_CENTER_LIMIT = 0.35
@@ -199,6 +223,8 @@ LINE_PENDING_ERROR_LIMIT = 0.30  # steering limit while a pivot is not yet confi
 LINE_TURN_EARLY_NEAR_MIN = 0.15
 LINE_TURN_EARLY_MIDDLE_MIN = 0.65
 LINE_TURN_EARLY_FRAMES = 2
+LINE_TURN_MIDDLE_ONLY_MIN = 0.75    # (v18.22) corner where the near band is empty and the line is far to the side
+LINE_TURN_MIDDLE_ONLY_FRAMES = 3    # in the middle band (square wave: the robot drove past it)
 
 # ---------------------------------------------------------------- gap crossing
 GAP_SPEED = BASE_SPEED
@@ -211,7 +237,7 @@ GAP_STEER_LIMIT = 0.015
 GAP_TRIM = 0.004
 GAP_APPROACH_FRAMES = 3
 GAP_APPROACH_MAX_AGE = 0.6
-GAP_ALIGNMENT = 0.25
+GAP_ALIGNMENT = 0.35            # track_a: was 0.25 (layout B offset gap; from v18.19)
 GAP_STRAIGHT_SPREAD = 0.12
 GAP_CONFIRM_FRAMES = 2
 
@@ -452,7 +478,89 @@ def find_junctions(mask, height, width, ref_x):
     return merged, ys
 
 _LAST_NEAR_X = [None]
+_DECOY_SEEN = [None]         # v18.20: time a decoy dash was last recognised (in detect_line), else None
+_GAP_LINE = [None]           # v18.20: floor lateral (mm) of our line when a gap crossing started, else None
+_NEAR_LATERAL = [None]       # v18.20: floor lateral (mm) of the near-band line in the latest frame
 _NEAR_CONTINUITY = [False]   # v18.2: set by NavigationCoordinator.step: True while in plain FOLLOW   # v18.2: where the line was in the near band last frame (for band continuity)
+
+
+# v18.20: image point -> floor point (camera model fitted to a real frame; same tables as the simulator)
+GROUND_ROWS = [0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95]
+GROUND_COLS = [0, 28, 56, 84, 112, 140, 168, 196, 223]
+GROUND_X = [   # forward mm from the wheel axle of image point (row, col)
+    [60, 714, 428, 370, 366, 412, 619, 60, 60], [2796, 425, 320, 292, 290, 313, 395, 1166, 60],
+    [610, 309, 259, 244, 243, 255, 296, 492, 60], [345, 242, 217, 208, 207, 214, 236, 313, 60],
+    [252, 204, 189, 184, 184, 188, 200, 238, 631], [201, 177, 168, 165, 165, 168, 175, 194, 305],
+    [168, 156, 152, 150, 150, 151, 155, 165, 205], [144, 140, 138, 138, 138, 138, 139, 143, 155],
+    [124, 125, 126, 126, 126, 126, 125, 125, 122], [110, 114, 116, 117, 117, 116, 115, 111, 101],
+    [98, 104, 107, 108, 108, 107, 105, 99, 84], [87, 96, 99, 101, 101, 100, 96, 89, 71],
+    [78, 88, 92, 94, 94, 92, 89, 80, 59], [69, 80, 85, 87, 87, 85, 81, 71, 47],
+    [60, 73, 78, 81, 81, 79, 74, 63, 36], [52, 66, 72, 75, 75, 73, 67, 55, 26],
+    [44, 59, 66, 69, 69, 67, 61, 48, 16], [36, 53, 60, 63, 64, 61, 54, 40, 5]]
+GROUND_Y = [   # mm to the LEFT of the robot's centre line
+    [0, 544, 170, 51, -36, -145, -426, 0, 0], [3932, 315, 125, 39, -28, -108, -265, -1460, 0],
+    [829, 225, 100, 32, -23, -87, -195, -597, 0], [457, 173, 82, 27, -19, -72, -153, -371, 0],
+    [329, 145, 71, 24, -17, -63, -129, -279, -1636], [261, 125, 64, 22, -15, -56, -112, -226, -778],
+    [218, 111, 57, 20, -14, -51, -100, -192, -522], [188, 100, 53, 18, -13, -46, -90, -168, -399],
+    [166, 91, 48, 17, -12, -43, -82, -149, -323], [150, 84, 45, 16, -11, -40, -77, -136, -277],
+    [138, 79, 43, 15, -11, -38, -72, -125, -246], [129, 74, 41, 14, -10, -36, -68, -117, -223],
+    [121, 71, 39, 14, -10, -34, -65, -111, -206], [115, 67, 37, 13, -9, -33, -62, -105, -191],
+    [110, 65, 36, 13, -9, -32, -59, -100, -182], [106, 63, 35, 12, -9, -31, -57, -97, -174],
+    [103, 61, 34, 12, -8, -30, -56, -94, -169], [101, 60, 33, 12, -8, -29, -55, -92, -166]]
+_GR, _GC = np.array(GROUND_ROWS, float), np.array(GROUND_COLS, float)
+
+
+def _ground_maps(size=224):
+    rows = (np.arange(size) + 0.5) / size
+    cols = np.arange(size) * 224.0 / size
+    def expand(table):
+        table = np.array(table, float)
+        tmp = np.array([np.interp(cols, _GC, table[i]) for i in range(len(_GR))])
+        return np.array([np.interp(rows, _GR, tmp[:, j]) for j in range(size)]).T
+    return expand(GROUND_X), expand(GROUND_Y)
+
+
+GROUND_FX, GROUND_FY = _ground_maps()          # (forward, left) mm of every pixel of a 224x224 frame
+
+
+def _floor_y(cx, y_row, width, height):
+    """Lateral floor position (mm, left +) of image point (cx, y_row) and its forward distance (mm)."""
+    col = min(223, max(0, int(cx * 224.0 / width)))
+    row = min(223, max(0, int(y_row * 224.0 / height)))
+    return float(GROUND_FY[row, col]), float(GROUND_FX[row, col])
+
+
+def _piece_angle(labels, label, width, height):
+    """Direction (deg from straight ahead, left +) of one tape piece on the floor, or None."""
+    pts = np.argwhere(labels == label)
+    if len(pts) < 12:
+        return None
+    pts = pts[:: max(1, len(pts) // 200)]
+    rows = np.clip((pts[:, 0] * 224.0 / height).astype(int), 0, 223)
+    cols = np.clip((pts[:, 1] * 224.0 / width).astype(int), 0, 223)
+    fx, fy = GROUND_FX[rows, cols], GROUND_FY[rows, cols]
+    ok = (fx > 0) & (fx < 400)
+    if ok.sum() < 12:
+        return None
+    fx, fy = fx[ok] - fx[ok].mean(), fy[ok] - fy[ok].mean()
+    cov = np.cov(np.vstack([fx, fy]))
+    w, v = np.linalg.eigh(cov)
+    d = v[:, int(np.argmax(w))]
+    length, thickness = 3.46 * np.sqrt(w.max()), 3.46 * np.sqrt(max(w.min(), 0.0))
+    if length < 25.0 or thickness > 35.0 or length < 2.0 * thickness:   # not a strip of tape (blob, shadow)
+        return None
+    return float(np.degrees(np.arctan2(d[1], d[0])))
+
+
+def _is_decoy(labels, label, offset, line_angle, width, height):
+    """v18.20: a separate tape piece beside our line that runs parallel to it = decoy dash."""
+    if not DASH_OFFSET_MM < offset < DASH_OFFSET_MAX_MM:
+        return False
+    a = _piece_angle(labels, label, width, height)
+    if a is None:
+        return False
+    diff = abs((a - line_angle + 90.0) % 180.0 - 90.0)
+    return diff <= DASH_PARALLEL_DEG
 
 
 def detect_line(frame, gray, green_colour):
@@ -467,6 +575,10 @@ def detect_line(frame, gray, green_colour):
         band_mask[int(y0 * height / 224.0):int(y1 * height / 224.0), int(x0 * width / 224.0):int(x1 * width / 224.0)] = 0
     overlay = frame.copy()
     positions, crossing = {}, set()
+    # v18.20: which tape pieces are connected (to tell a broken line's decoy dashes from our own line)
+    # (on the full mask: blanking the chassis boxes can cut one tape into two pieces)
+    labels = cv2.connectedComponents((mask > 0).astype(np.uint8))[1] if _NEAR_CONTINUITY[0] else None
+    chosen = {}          # band -> (label, floor lateral mm, floor forward mm)
     for name, top, bottom in BANDS:
         y0, y1 = int(top * height), int(bottom * height)
         strip = band_mask[y0:y1, :]
@@ -489,11 +601,32 @@ def detect_line(frame, gray, green_colour):
             below = positions.get("near") if name == "middle" else (positions.get("middle") if positions.get("middle") is not None else positions.get("near"))
             if below is not None:
                 ref = width / 2.0 * (1.0 + below)
+        if cands and _GAP_LINE[0] is not None:
+            # v18.20: crossing a gap next to decoy dashes: only tape in line with where our line was counts
+            yc = (y0 + y1) / 2.0
+            cands = [t for t in cands if abs(_floor_y(t[1], yc, width, height)[0] - _GAP_LINE[0]) <= DASH_GAP_TOL_MM]
         if cands:
             if ref is None:
                 contour = max((c for c, _ in cands), key=cv2.contourArea)
             else:
                 contour, cx_best = min(cands, key=lambda t: abs(t[1] - ref))
+                if labels is not None and name == "near":
+                    # v18.20: broken line with decoy dashes beside it (layout B): our piece has ended and the
+                    # closest tape is a separate dash well to the side. Report the line as lost, so the gap
+                    # logic drives straight on instead of steering onto the decoy.
+                    yc = (y0 + y1) / 2.0
+                    bx, _, bw, _ = cv2.boundingRect(contour)
+                    covers_ref = bx - 2 <= ref <= bx + bw + 2       # same tape still under the old position
+                    jump = abs(_floor_y(cx_best, yc, width, height)[0] - _floor_y(ref, yc, width, height)[0])
+                    # our piece is the tape just below the near band, under the old position; the candidate
+                    # is a decoy only if it is a different piece (a zig-zag swings fast but stays one piece)
+                    below_rows = labels[y1:min(height, int(0.96 * height)), max(0, int(ref) - 15):int(ref) + 16]
+                    ours = set(int(v) for v in np.unique(below_rows) if v != 0)
+                    px0, py0 = contour[0][0]
+                    other_piece = bool(ours) and int(labels[y0 + py0, px0]) not in ours
+                    if (not covers_ref and other_piece
+                            and _is_decoy(labels, int(labels[y0 + py0, px0]), jump, 0.0, width, height)):
+                        _DECOY_SEEN[0] = True     # dashed section: keep following, softly (dash mode)
                 if name == "near" and abs(cx_best - ref) > NEAR_JUMP_MAX * width / 2.0:
                     # v18.10: while plainly following, the line we were on has left the near band and the only
                     # tape left is another stroke far across the image. Jumping onto it steered the robot
@@ -520,11 +653,32 @@ def detect_line(frame, gray, green_colour):
                     if sx is not None:
                         cx = sx
                         crossing.add(name)
+                if labels is not None:
+                    px, py = contour[0][0]
+                    label = int(labels[y0 + py, px])
+                    lat, fwd = _floor_y(cx, (y0 + y1) / 2.0, width, height)
+                    lower = [chosen[n] for n in ("near", "middle") if n in chosen and n != name]
+                    if name != "near" and lower and label not in [l[0] for l in lower]:
+                        # v18.20: a separate piece of tape: keep it only if it continues our line (a gap in a
+                        # broken line), not if it lies off to the side (a decoy dash).
+                        slope = 0.0
+                        if len(lower) >= 2:
+                            (_, la, fa), (_, lb, fb) = lower[0], lower[1]
+                            slope = (lb - la) / (fb - fa) if abs(fb - fa) > 1e-3 else 0.0
+                            pred = lb + slope * (fwd - fb)
+                        else:
+                            pred = lower[-1][1]
+                        if _is_decoy(labels, label, abs(lat - pred), float(np.degrees(np.arctan(slope))),
+                                     width, height):
+                            _DECOY_SEEN[0] = True     # dashed section: keep following, softly (dash mode)
+                            cv2.rectangle(overlay, (0, y0), (width - 1, y1), (0, 0, 255), 1)
+                    chosen[name] = (label, lat, fwd)
                 positions[name] = (cx - width / 2.0) / (width / 2.0)
                 cv2.circle(overlay, (int(cx), (y0 + y1) // 2), 4, (0, 255, 0), -1)
         cv2.rectangle(overlay, (0, y0), (width - 1, y1), (255, 0, 0), 1)
     near = positions.get("near")
     _LAST_NEAR_X[0] = None if near is None else width / 2.0 * (1.0 + near)
+    _NEAR_LATERAL[0] = None if near is None else _floor_y(_LAST_NEAR_X[0], (BANDS[0][1] + BANDS[0][2]) / 2.0 * height, width, height)[0]
     return positions, crossing, mask, overlay
 
 def get_line_points(positions, width, height):
@@ -738,6 +892,7 @@ class BlackLineController:
     """
     def __init__(self):
         self.stopped = False
+        self.dash_until = 0.0        # dash mode (side dashes seen recently) until this time
         self.last_direction = 0      # sign of the last clear steering error (+1 right, -1 left)
         self.lost_started = None     # time the line disappeared
         self.filtered_error = None   # smoothed error, ordinary following only
@@ -784,6 +939,14 @@ class BlackLineController:
         self.lost_started = None
 
         error, zigzag = self.steering_error(positions, visible)
+        if now < self.dash_until and self.turn_started is None:
+            # dashed section with side dashes: follow the general path of the pieces, gently, and never
+            # pivot on a dash (a pivot there lost the line). Steering error is the plain average of the
+            # bands, capped.
+            values = [v for _, v in visible]
+            error = clamp(sum(values) / len(values), -DASH_ERROR_MAX, DASH_ERROR_MAX)
+            self.reset_candidate()
+            return self.follow(error, False)
         if abs(error) > 0.15:
             self.last_direction = 1 if error > 0 else -1
 
@@ -849,6 +1012,15 @@ class BlackLineController:
             self.turn_started = None
             self.turn_direction = 0
             return None
+        # (18.14-d) zig-zag / square wave: the next bend is already in view, on the other side, so the middle
+        # band never centres. End the pivot once the near band is roughly centred instead of spinning on
+        # (runs 14:57 / 14:59: zig-zag tip; 15:03: square wave).
+        if (near is not None and middle is not None and abs(near) < TURN_EXIT_NEXT_BEND
+                and near * middle < 0 and abs(middle) >= TURN_EXIT_MIDDLE
+                and middle * self.turn_direction < 0):      # next bend on the side we turned away from
+            self.turn_started = None
+            self.turn_direction = 0
+            return None
         if abs(error) < self.best_turn_error - TURN_PROGRESS:
             self.best_turn_error, self.last_progress = abs(error), now
         if now - self.last_progress >= TURN_STALL_TIMEOUT:
@@ -872,8 +1044,12 @@ class BlackLineController:
             early_corner = (near is not None and middle is not None
                             and abs(near) >= LINE_TURN_EARLY_NEAR_MIN and abs(middle) >= LINE_TURN_EARLY_MIDDLE_MIN
                             and near * middle > 0 and near * sign > 0)       # v18.6
+            middle_alone = (near is None and middle is not None and abs(middle) >= LINE_TURN_MIDDLE_ONLY_MIN
+                            and middle * sign > 0)                            # (v18.22)
             if early_corner:
                 candidate, required = sign, LINE_TURN_EARLY_FRAMES
+            elif middle_alone:
+                candidate, near_only, required = sign, True, LINE_TURN_MIDDLE_ONLY_FRAMES
             elif near_and_middle_agree:
                 candidate = sign
             elif near_alone:
@@ -926,6 +1102,9 @@ class GapCrossingController:
         self.saved_correction = 0.0
         self.gap_started = None
         self.confirm_frames = 0
+        self.last_lateral = None
+        self.decoy_at = None
+        _GAP_LINE[0] = None
 
     def gap_commands(self):
         return (clamp(GAP_SPEED + GAP_TRIM, 0.0, MAX_SPEED),        # v18.8: fixed trim, not saved steering
@@ -937,14 +1116,20 @@ class GapCrossingController:
             return 0.0, 0.0, "STOP: controller stopped"
         near, middle = positions.get("near"), positions.get("middle")
         values = [v for v in positions.values() if v is not None]
+        if _DECOY_SEEN[0]:
+            self.decoy_at = now
+            self.black_line.dash_until = now + DASH_MODE_TIME
+            _DECOY_SEEN[0] = None
 
         if self.gap_started is not None:
             if now - self.gap_started >= GAP_TIMEOUT:
+                _GAP_LINE[0] = None
                 return self.black_line.stop("gap crossing timed out")
             self.confirm_frames = self.confirm_frames + 1 if (near is not None and middle is not None) else 0
             if self.confirm_frames < GAP_CONFIRM_FRAMES:
                 return self.gap_commands()
             self.gap_started = None
+            _GAP_LINE[0] = None
             self.confirm_frames = 0
             self.black_line.lost_started = None
             self.black_line.last_direction = 0
@@ -953,6 +1138,9 @@ class GapCrossingController:
             recent = self.straight_seen is not None and now - self.straight_seen <= GAP_APPROACH_MAX_AGE
             if self.black_line.turn_started is None and recent and self.straight_frames >= GAP_APPROACH_FRAMES:
                 self.gap_started = now
+                # v18.20: only next to decoy dashes: accept only tape in line with our old line
+                recent_decoy = self.decoy_at is not None and now - self.decoy_at <= 1.0
+                _GAP_LINE[0] = None   # soft dash mode: any tape ahead may be the next dash
                 self.straight_frames = 0
                 self.straight_seen = None
                 self.confirm_frames = 0
@@ -960,8 +1148,12 @@ class GapCrossingController:
             return self.black_line.step(positions, now)
 
         left, right, state = self.black_line.step(positions, now)
-        aligned = max(abs(v) for v in values) <= GAP_ALIGNMENT
-        straight = len(values) >= 2 and max(values) - min(values) <= GAP_STRAIGHT_SPREAD
+        # judged on near/middle only (the far band can see decoy dashes or the bent end of the tape)
+        close = [v for v in (near, middle) if v is not None]
+        aligned = bool(close) and max(abs(v) for v in close) <= GAP_ALIGNMENT
+        straight = len(close) >= 2 and max(close) - min(close) <= GAP_STRAIGHT_SPREAD
+        if near is not None:
+            self.last_lateral = _NEAR_LATERAL[0]       # decoy dashes: where our line is on the floor
         if state == "FOLLOW" and near is not None and aligned and straight:
             if self.straight_seen is None or now - self.straight_seen > GAP_APPROACH_MAX_AGE:
                 self.straight_frames = 0
@@ -969,13 +1161,18 @@ class GapCrossingController:
             self.straight_seen = now
             correction = clamp((left - right) / 2.0, -GAP_STEER_LIMIT, GAP_STEER_LIMIT)
             self.saved_correction = 0.5 * self.saved_correction + 0.5 * correction
-        elif state != "FOLLOW" or not aligned or (len(values) >= 2 and not straight):
+        elif state == "FOLLOW" and aligned and len(close) == 1 and self.straight_seen is not None:
+            # only the near band still sees our line (the bands above see a gap or decoy dashes):
+            # the straight approach is still on, keep it fresh
+            self.straight_seen = now
+        elif state != "FOLLOW" or not aligned or (len(close) >= 2 and not straight):
             self.straight_frames = 0
             self.straight_seen = None
         return left, right, state
 
 # -------------------- green
 GREEN_DIRECTIONS = ("LEFT", "RIGHT", "BOTH")
+GREEN_PREEMPT_NEAR_MAX = 0.35   # green may interrupt a black-line pivot only with the near band this centred
 
 def line_centered(positions):
     return all(positions.get(n) is not None and abs(positions[n]) < TURN_EXIT for n in ("near", "middle"))
@@ -1422,6 +1619,8 @@ class NavigationCoordinator:
         self.finish_reached_at = None     # foil reached the near band; optional short roll before stopping
         self.finish_approach_started = None   # v18.14
         self.finish_red_under_at = None
+        self.finish_silver_seen = 0       # (v18.18) frames with the foil close ahead during the approach
+        self.finish_ignore_red_until = 0.0
         self.last_command = (BASE_SPEED, BASE_SPEED)   # used to blend smoothly into a green turn
         self.last_state = "FOLLOW"
         _LAST_NEAR_X[0] = None          # v18.2: a new run starts without band-continuity memory
@@ -1512,16 +1711,30 @@ class NavigationCoordinator:
         red_low_y = obs.finish[3]
         on_red = red_low_y is not None and red_low_y >= FINISH_RED_NEAR_Y
         if self.finish_approach_started is None:
+            if now < self.finish_ignore_red_until:
+                return None
             line_gone = all(v is None for v in obs.positions.values())
             if self.finish_red_seen_at is None and not (on_red and line_gone):
                 return None
             self.finish_approach_started = now
             self.finish_red_under_at = now
+            self.finish_silver_seen = 0
         if on_red:
             self.finish_red_under_at = now
+        if obs.finish[2] is not None and obs.finish[2] >= FINISH_STOP_Y:
+            self.finish_silver_seen += 1
         if (now - self.finish_red_under_at > FINISH_PAST_RED_TIME
                 or now - self.finish_approach_started > FINISH_APPROACH_TIMEOUT):
-            self.finish_reached_at = now          # on the finish area: stop here
+            if self.finish_silver_seen >= FINISH_SILVER_CONFIRM_FRAMES:
+                self.finish_reached_at = now      # red then foil: on the finish area, stop here
+                return None
+            # (v18.18) red without any silver foil is not the finish (a red object on the course):
+            # forget it and go back to following the line.
+            self.finish_approach_started = None
+            self.finish_red_seen_at = None
+            self.finish_red_frames = 0
+            self.finish_silver_frames = 0
+            self.finish_ignore_red_until = now + FINISH_RED_IGNORE_TIME
             return None
         self.active_controller = "FINISHING"
         return (clamp(GAP_SPEED + GAP_TRIM, 0.0, MAX_SPEED), clamp(GAP_SPEED - GAP_TRIM, 0.0, MAX_SPEED),
@@ -1549,7 +1762,14 @@ class NavigationCoordinator:
         # Green may pre-empt a black-line pivot only if a junction is visible (the crossbar caused it),
         # and never interrupts a gap crossing.
         line_turning = self.gap.black_line.turn_started is not None
-        can_start_green = self.gap.gap_started is None and (not line_turning or obs.junction_y is not None)
+        # (from v18.21) a pivot on a corner (the line under the robot, in the near band, is still well off to
+        # the side) is finished first; only a pivot caused by a crossbar (near band still on the approach line)
+        # may be pre-empted by green. Starting the marker turn half-way round a loop corner made the robot
+        # meet the junction at an angle and turn onto the wrong arm.
+        near_now = obs.positions.get("near")
+        mid_corner = line_turning and (near_now is None or abs(near_now) > GREEN_PREEMPT_NEAR_MAX)
+        can_start_green = self.gap.gap_started is None and (not line_turning or obs.junction_y is not None) \
+            and not mid_corner
         command = self.green_turn.step(obs, now, can_start=can_start_green, last_command=self.last_command)
 
         if command is not None:
